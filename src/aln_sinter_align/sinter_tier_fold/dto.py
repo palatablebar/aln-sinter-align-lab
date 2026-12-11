@@ -50,7 +50,12 @@ class TierFoldAccumulator:
 
 @dataclass(frozen=True, slots=True)
 class ShardFoldDelta:
-    """Reversible per-tier fold delta produced by one micro-batch or shard."""
+    """Reversible per-tier fold delta produced by one micro-batch or shard.
+
+    When the delta belongs to one isolated ``(furnace_id, segment_id)`` cell,
+    ``cell_key`` carries the canonical ``furnace\\x1fsegment`` coordinate and
+    ``tier_deltas`` remains keyed by raw axial tier id inside that cell.
+    """
 
     shard_id: str
     version_id: str
@@ -58,6 +63,9 @@ class ShardFoldDelta:
     masked_count: int
     tier_deltas: dict[str, TierFoldAccumulator]
     segment_tag: str = "default"
+    furnace_id: str = ""
+    segment_id: str = "default"
+    cell_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +74,9 @@ class ShardFoldDelta:
             "active_count": self.active_count,
             "masked_count": self.masked_count,
             "segment_tag": self.segment_tag,
+            "furnace_id": self.furnace_id,
+            "segment_id": self.segment_id,
+            "cell_key": self.cell_key,
             "tier_deltas": {k: v.to_dict() for k, v in sorted(self.tier_deltas.items())},
         }
 
@@ -79,7 +90,60 @@ class ShardFoldDelta:
             masked_count=int(raw["masked_count"]),
             tier_deltas=tiers,
             segment_tag=str(raw.get("segment_tag", "default")),
+            furnace_id=str(raw.get("furnace_id", "")),
+            segment_id=str(raw.get("segment_id", "default")),
+            cell_key=str(raw.get("cell_key", "")),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CellBundleDelta:
+    """One idempotent commit's worth of cell-scoped shard deltas.
+
+    A mixed micro-batch packing produces one bundle containing one
+    :class:`ShardFoldDelta` per touched ``(furnace, segment)`` cell. The bundle
+    is the reversible ledger unit used by the multi-furnace WAL path.
+    """
+
+    version_id: str
+    cells: dict[str, ShardFoldDelta]
+
+    KIND = "cell_bundle_v1"
+
+    @property
+    def active_count(self) -> int:
+        return sum(d.active_count for d in self.cells.values())
+
+    @property
+    def masked_count(self) -> int:
+        return sum(d.masked_count for d in self.cells.values())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.KIND,
+            "version_id": self.version_id,
+            "cells": {k: v.to_dict() for k, v in sorted(self.cells.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> CellBundleDelta:
+        if isinstance(raw, str):
+            import json
+
+            raw = json.loads(raw)
+        cells_raw = dict(raw.get("cells", {}))
+        cells = {str(k): ShardFoldDelta.from_dict(v) for k, v in cells_raw.items()}
+        return cls(version_id=str(raw.get("version_id", "")), cells=cells)
+
+    @classmethod
+    def parse_maybe_bundle(cls, raw: dict[str, Any] | str) -> "CellBundleDelta | ShardFoldDelta":
+        """Decode a stored delta_json that may be either a bundle or legacy delta."""
+        import json
+
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(data, dict) and data.get("kind") == cls.KIND:
+            return cls.from_dict(data)
+        return ShardFoldDelta.from_dict(data)
 
 
 @dataclass(frozen=True, slots=True)

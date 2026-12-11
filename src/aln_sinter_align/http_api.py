@@ -20,8 +20,10 @@ from aln_sinter_align.ram_stack_ingest.dto import IngestValidationError
 ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "description": "Service liveness and active curve version"},
     {"method": "GET", "path": "/routes", "description": "List available HTTP endpoints"},
-    {"method": "POST", "path": "/api/v1/sinter/stacks", "description": "Submit and align an axial probe batch"},
+    {"method": "POST", "path": "/api/v1/sinter/stacks", "description": "Submit and align a mixed furnace/segment probe batch (adaptive pack/split)"},
     {"method": "GET", "path": "/api/v1/sinter/state", "description": "Fetch active curve state and tier checkpoints"},
+    {"method": "GET", "path": "/api/v1/sinter/cells", "description": "Fetch per-furnace/segment cell deltas and pressure epochs"},
+    {"method": "POST", "path": "/api/v1/sinter/flush", "description": "Commit unified per-cell pressure step boundaries for accumulated micro-batches"},
     {"method": "GET", "path": "/api/v1/sinter/audit", "description": "Fetch WAL ledger summary and parity audit"},
     {"method": "POST", "path": "/api/v1/sinter/rollback", "description": "Roll back curve version or retract a commit"},
 )
@@ -55,11 +57,20 @@ class SinterHttpRouter:
                 return HTTPStatus.OK.value, {"routes": list(ROUTE_MANIFEST)}
             if verb == "GET" and path == "/api/v1/sinter/state":
                 return HTTPStatus.OK.value, self._coordinator.get_state_snapshot()
+            if verb == "GET" and path == "/api/v1/sinter/cells":
+                return HTTPStatus.OK.value, self._coordinator.get_cells_snapshot()
             if verb == "GET" and path == "/api/v1/sinter/audit":
                 return HTTPStatus.OK.value, self._coordinator.get_audit_report()
             if verb == "POST" and path == "/api/v1/sinter/stacks":
                 payload = self._decode_json(body)
                 return self._handle_post_stacks(payload)
+            if verb == "POST" and path == "/api/v1/sinter/flush":
+                payload = self._decode_json(body)
+                cells = payload.get("cell_keys")
+                result = self._coordinator.flush_press_steps(
+                    cell_keys=list(cells) if isinstance(cells, list) else None
+                )
+                return HTTPStatus.OK.value, result
             if verb == "POST" and path == "/api/v1/sinter/rollback":
                 payload = self._decode_json(body)
                 return self._handle_post_rollback(payload)
@@ -97,13 +108,25 @@ class SinterHttpRouter:
         wm_raw = payload.get("watermark_ms")
         watermark_ms = int(wm_raw) if wm_raw is not None else None
         step_commit = bool(payload.get("step_commit", True))
-        result = self._coordinator.process_stack_batch(
-            samples=samples,
-            commit_key=commit_key,
-            shard_id=shard_id,
-            watermark_ms=watermark_ms,
-            step_commit=step_commit,
-        )
+        force_split = bool(payload.get("force_split", payload.get("split_by_furnace", False)))
+        auto_pack = bool(payload.get("auto_pack", True))
+        if auto_pack:
+            result = self._coordinator.submit_incoming(
+                samples=samples,
+                commit_key=commit_key,
+                shard_id=shard_id,
+                watermark_ms=watermark_ms,
+                step_commit=step_commit,
+                force_split=force_split,
+            )
+        else:
+            result = self._coordinator.process_stack_batch(
+                samples=samples,
+                commit_key=commit_key,
+                shard_id=shard_id,
+                watermark_ms=watermark_ms,
+                step_commit=step_commit,
+            )
         return HTTPStatus.OK.value, result
 
     def _handle_post_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:

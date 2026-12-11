@@ -76,6 +76,6 @@ press_curve_step      grain_drift_fence
 
 当前 v1 版本全部测试与验收指标保持稳定，同时在数据结构与协调层预留以下三项第二阶段演进挂载点：
 
-1. **动态异构微批打包对齐（Mixed Micro-Batch Packing）**：在 `ram_stack_ingest` 的 `IngestPolicy` 与 `sinter_tier_fold` 的 `ShardFoldDelta` 中预留多炉次分段打包边界标识，后续可在单次推理/聚合微批内混排不同烧结阶段的层片记录而不产生跨段统计泄漏。
+1. **动态异构微批打包对齐（Mixed Micro-Batch Packing，已落地）**：以 `ram_stack_ingest.dto.CellCoordinate=(furnace_id, segment_id)` 为隔离坐标，`AxialProbeSample.segment_id` 接受 `segment_id/segment_tag/sinter_segment/stage` 别名；`sinter_tier_fold` 新增 `CellFoldRegistry`（每 cell 一个 `AxialFoldEngine`）、带 `cell_key/furnace_id/segment_id` 的 `ShardFoldDelta` 与 `CellBundleDelta` 信封；`press_curve_step` 新增 `CellPressRegistry` 与可持久化的 `PressEpochState`，并提供 `apply_epoch_from_accumulators` 在步长边界按最终 cell 折叠状态与最终漂移判定一次性定压。`ram_stack_ingest.facade.AdaptivePackPlanner` 依据块大小、cell 数与近期 P95 时延在 `single_cell/mixed_pack/split_by_cell` 间决策：cell 键隔离保证混批数值安全（快路径单事务单 bundle），仅在护栏/反馈触发时按确定性派生 `commit_key` 分 cell 拆批。WAL 新增 `cell_checkpoints`、`cell_press_state` 两表与 `commit_cell_bundle/retract_cell_commit/load_cell_*` 方法，中断重启后从检查点重建全部 cell 折叠态与压力纪元。验收驱动见 `aln_sinter_align/mixed_scenario.py` 与 `tests/test_multi_furnace_alignment.py`。
 2. **双版本影子回滚与灰度观测（Canary Dual-Version Shadow Rollback）**：在 `furnace_ver_wal` 的 `SinterCurveVersion` 与 `coordinator.py` 中预留 `parent_version_id` 与独立纪元检查点隔离能力，后续可扩展为线上激活版本与候选曲线版本并行对拍、按差异阈值自动回滚。
 3. **自适应离群分片降权与增量对账快照（Adaptive Outlier Shard Downweighting）**：在 `grain_drift_fence` 的 `DriftFenceReport` 与 `tier_checkpoints` 之间预留分片级置信权重与增量快照摘要，后续可对高频抖动热电偶通道实施平滑降权并输出周期性增量对账报告。

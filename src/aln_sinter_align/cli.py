@@ -34,6 +34,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay_cmd.add_argument("--seed", type=int, default=9915, help="Deterministic PRNG seed")
 
+    mixed_cmd = sub.add_parser(
+        "mixed-align",
+        aliases=["run", "mixed", "align", "multi-furnace", "mixed-batch"],
+        help="Multi-furnace/segment mixed reception parity, mask/late invariance, restart resume, and adaptive packing",
+    )
+    mixed_cmd.add_argument("--furnaces", type=int, default=3, help="Number of synthetic furnaces")
+    mixed_cmd.add_argument("--segments", type=int, default=2, help="Number of sintering segments per furnace")
+    mixed_cmd.add_argument("--tiers", type=int, default=8, help="Number of axial tiers per cell")
+    mixed_cmd.add_argument("--per-cell", type=int, default=48, help="Samples generated per furnace/segment cell")
+    mixed_cmd.add_argument("--chunks", type=int, default=12, help="Concurrent out-of-order chunk count")
+    mixed_cmd.add_argument("--workers", type=int, default=6, help="Concurrent submission worker threads")
+    mixed_cmd.add_argument("--seed", type=int, default=20261211, help="Deterministic PRNG seed")
+    mixed_cmd.add_argument("--no-perf", action="store_true", help="Skip packing/benchmark measurements")
+
     serve_cmd = sub.add_parser("serve", help="Start pure-stdlib HTTP JSON API server")
     serve_cmd.add_argument("--host", default="127.0.0.1", help="Bind host address")
     serve_cmd.add_argument("--port", type=int, default=8000, help="Bind TCP port")
@@ -62,6 +76,29 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, object] |
     if args.command in ("fault-replay", "fuzz"):
         bench = SinterParityBench()
         report = bench.run_fault_replay(seed=args.seed).to_dict()
+        return (0 if report["all_passed"] else 1), report
+
+    if args.command in (
+        "mixed-align", "run", "mixed", "align", "multi-furnace", "mixed-batch",
+    ):
+        from aln_sinter_align.mixed_scenario import run_mixed_alignment_scenario
+
+        furnace_ids = tuple(f"HPF-{i + 1:02d}" for i in range(max(1, args.furnaces)))
+        segment_ids = tuple(
+            ("HEAT", "RAMP", "SOAK", "COOL")[: max(1, args.segments)]
+            if args.segments <= 4
+            else tuple(f"SEG{i:02d}" for i in range(args.segments))
+        )
+        report = run_mixed_alignment_scenario(
+            furnaces=furnace_ids,
+            segments=segment_ids,
+            num_tiers=args.tiers,
+            per_cell=args.per_cell,
+            seed=args.seed,
+            chunk_count=args.chunks,
+            workers=args.workers,
+            include_perf=not args.no_perf,
+        ).to_dict()
         return (0 if report["all_passed"] else 1), report
 
     if args.command == "serve":

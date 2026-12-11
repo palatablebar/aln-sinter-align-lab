@@ -1,6 +1,7 @@
 """Multi-tier graphite die canonical pairwise folding, shard merge, and retraction."""
 
 from aln_sinter_align.sinter_tier_fold.dto import (
+    CellBundleDelta,
     FoldInvariantError,
     ShardFoldDelta,
     StackFoldSummary,
@@ -9,6 +10,7 @@ from aln_sinter_align.sinter_tier_fold.dto import (
 )
 from aln_sinter_align.sinter_tier_fold.facade import (
     AxialFoldEngine,
+    CellFoldRegistry,
     finalize_stack_summary,
     finalize_tier_accumulator,
     merge_tier_accumulators,
@@ -17,6 +19,8 @@ from aln_sinter_align.sinter_tier_fold.facade import (
 
 __all__ = [
     "AxialFoldEngine",
+    "CellBundleDelta",
+    "CellFoldRegistry",
     "FoldInvariantError",
     "ShardFoldDelta",
     "StackFoldSummary",

@@ -41,6 +41,55 @@ class PressStepState:
 
 
 @dataclass(frozen=True, slots=True)
+class PressEpochState:
+    """Full restorable press-controller epoch, including an uncommitted gradient buffer.
+
+    Persisting this per furnace/segment cell lets a restarted process continue
+    accumulating micro-batch gradients exactly where the interrupted run left
+    off, so restart+resume matches the uninterrupted run bit-for-bit within the
+    project numerical tolerance.
+    """
+
+    version_id: str
+    step_count: int
+    press_setpoint_mpa: float
+    soak_trim_c: float
+    pending_active_count: int
+    pending_micro_batch_count: int
+    sum_grad_press: CompensatedPair = (0.0, 0.0)
+    sum_grad_soak: CompensatedPair = (0.0, 0.0)
+    discarded_stale_buffers: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "version_id": self.version_id,
+            "step_count": self.step_count,
+            "press_setpoint_mpa": self.press_setpoint_mpa,
+            "soak_trim_c": self.soak_trim_c,
+            "pending_active_count": self.pending_active_count,
+            "pending_micro_batch_count": self.pending_micro_batch_count,
+            "sum_grad_press": list(self.sum_grad_press),
+            "sum_grad_soak": list(self.sum_grad_soak),
+            "discarded_stale_buffers": self.discarded_stale_buffers,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, object]) -> "PressEpochState":
+        pair = lambda key: (float(raw[key][0]), float(raw[key][1]))  # type: ignore[index]
+        return cls(
+            version_id=str(raw["version_id"]),
+            step_count=int(raw["step_count"]),
+            press_setpoint_mpa=float(raw["press_setpoint_mpa"]),
+            soak_trim_c=float(raw["soak_trim_c"]),
+            pending_active_count=int(raw["pending_active_count"]),
+            pending_micro_batch_count=int(raw.get("pending_micro_batch_count", 0)),
+            sum_grad_press=pair("sum_grad_press"),
+            sum_grad_soak=pair("sum_grad_soak"),
+            discarded_stale_buffers=int(raw.get("discarded_stale_buffers", 0)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class PressStepReceipt:
     """Diagnostic receipt returned when committing an accumulated pressure curve step."""
 

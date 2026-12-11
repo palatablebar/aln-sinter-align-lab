@@ -18,6 +18,12 @@ pytest -q
 # 运行合成 AlN 热压烧结炉演示流水线（输出结构化 JSON 诊断报告）
 PYTHONPATH=src python3 -m aln_sinter_align.cli demo
 
+# 多炉多段混批对齐验收：五态对拍之外，验证 (炉×烧结段×层) 隔离、垫片/断偶/超期零贡献、
+# 并发乱序中断重启续跑一致、自适应拆批与时延/峰值内存基线（输出结构化 JSON 报告）
+PYTHONPATH=src python3 -m aln_sinter_align.cli run
+# 等价别名：mixed-align / mixed；可调节炉数、段数、每 cell 样本数、并发块数与线程数
+PYTHONPATH=src python3 -m aln_sinter_align.cli mixed-align --furnaces 3 --segments 2 --per-cell 48 --chunks 12 --workers 6
+
 # 运行吞吐、P95 延迟与 tracemalloc 线性内存基线评测
 PYTHONPATH=src python3 -m aln_sinter_align.cli bench --items 600 --batches 12
 
@@ -42,6 +48,16 @@ PYTHONPATH=src python3 -m aln_sinter_align.cli serve --host 127.0.0.1 --port 800
 
 详细设计权衡、数据结构与第二阶段演进接口见 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/SPEC.md](docs/SPEC.md)。
 
+## 多炉多段混批隔离与重启续跑
+
+测温接口常把多台热压炉、不同烧结段（`HEAT`/`RAMP`/`SOAK`/`COOL` 或自定义 `segment_id`）的采样混在同一并发流中；同编号层（如 `T01`）在各炉各段都独立存在。v2 对齐内核以隔离单元坐标 `CellCoordinate = (furnace_id, segment_id)` 为界：
+
+- **单元内沿用 v1 高精度补偿折叠**：`CellFoldRegistry` 为每个 cell 持有独立 `AxialFoldEngine`（仅 O(层) 固定大小补偿状态），`CellPressRegistry` 为每个 cell 持有独立 `PressCurveController`（独立步数、设定压力、soak trim 与未提交梯度缓冲）。混批一个 bundle 提交内包含每 cell 一个 `ShardFoldDelta`，结合律/交换律/可逆撤回与五态等价性不变。
+- **整批一致性**：`run` 验收对每个 cell 做“混收一次提交 vs 该 cell 全部样本单独整批”的逐层均值/方差/轴向温差/均值压力/密度与压力设定对拍，门槛 `< 1e-12`（合成场景实测最大偏差 `0.0`）。并发乱序分块 + 中断后以同一 SQLite 文件重启续跑，与未中断并发运行逐字段一致（实测 `0.0`）；幂等 `commit_key` 重放不改变状态。
+- **零贡献污染**：垫片 `is_spacer_pad`、`PAD/OPEN_TC/FAULT`、非有限值、温阈/哨兵仍按 v1 掩码；`IngestPolicy(exclude_late=True)`（`AlnSinterCoordinator` 默认开启）把超过 `max_lateness_ms` 窗口的超期到达标记为 `late_overdue` 零贡献掩码，任何污染注入前后温差与压力逐位相等。
+- **自适应拆批**：`AdaptivePackPlanner` 对每个到达块输出 `single_cell` / `mixed_pack` / `split_by_cell` 决策——默认在 `pack_max_items`/`pack_max_cells` 护栏内走单次提交的混批快路径（cell 键已保证不串炉）；块过大、cell 过多或近期 P95 时延超过 `latency_budget_ms` 反馈阈值时按 cell 确定性派生 `commit_key` 拆分。`run` 报告同时给出自适应混批与强制分炉拆分的吞吐/P95/tracemalloc 峰值及 2× 规模内存增长比（≤2.6）。
+- **持久化与恢复**：WAL 新增 `cell_checkpoints`（主键 `(version_id, cell_key, tier_id)`）与 `cell_press_state`（主键 `(version_id, cell_key)`，含补偿梯度对），`ram_commits.delta_json` 以 `cell_bundle_v1` 信封保存整包可逆 delta；重启时协调器从两类检查点重建折叠注册表与全部压力纪元。
+
 ## HTTP API 接口说明
 
 服务基于 `http.server.ThreadingHTTPServer` 提供轻量化 JSON API，统一采用 `/api/v1/sinter/` 业务前缀：
@@ -50,9 +66,11 @@ PYTHONPATH=src python3 -m aln_sinter_align.cli serve --host 127.0.0.1 --port 800
 | --- | --- |
 | `GET /healthz` | 服务存活检查，返回当前激活的烧结曲线版本与锁修订号 |
 | `GET /routes` | 列出所有已注册路由与方法说明 |
-| `POST /api/v1/sinter/stacks` | 提交轴向测温微批/分片采样，执行水位过滤、规范折算、WAL 幂等落盘与加压步进 |
-| `GET /api/v1/sinter/state` | 查询当前激活烧结曲线版本、各层片聚合检查点、压头压力设定值与离群温层列表 |
-| `GET /api/v1/sinter/audit` | 返回五态对拍审计结果、WAL 提交/撤回账本摘要与水位统计 |
+| `POST /api/v1/sinter/stacks` | 提交轴向测温微批/分片采样（支持每条样本带 `segment_id`/`segment_tag`），执行水位过滤、`(furnace_id, segment_id, tier_id)` 单元隔离折算、WAL 幂等落盘与加压步进；默认 `auto_pack=true`，由 `AdaptivePackPlanner` 决定单 cell/混批打包/按 cell 拆分 |
+| `GET /api/v1/sinter/state` | 查询当前激活烧结曲线版本、各层片聚合检查点、压头压力设定值与离群温层列表（多炉多段时含 `cells` 单元视图） |
+| `GET /api/v1/sinter/cells` | 按 `(furnace_id, segment_id)` 返回每个隔离单元的逐层温差、方差、漂移隔离与独立压力纪元 |
+| `POST /api/v1/sinter/flush` | 在微批/并发收样边界，按各 cell 最终折叠状态与最终漂移判定统一提交压力步（等价于该 cell 整批一次更新） |
+| `GET /api/v1/sinter/audit` | 返回五态对拍审计结果、WAL 提交/撤回账本摘要、水位统计与自适应打包决策计数 |
 | `POST /api/v1/sinter/rollback` | 执行带乐观锁校验的曲线版本切换/回滚（`action="rollback"`）或指定炉批分片撤回（`action="retract"`） |
 
 ## 可选容器化部署

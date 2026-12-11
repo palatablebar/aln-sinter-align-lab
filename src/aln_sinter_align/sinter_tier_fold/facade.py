@@ -15,8 +15,9 @@ from aln_sinter_align.axial_delta_norm.facade import (
     dd_to_float,
     pairwise_dd_sum,
 )
-from aln_sinter_align.ram_stack_ingest.dto import MaskedSampleRecord
+from aln_sinter_align.ram_stack_ingest.dto import CellCoordinate, MaskedSampleRecord
 from aln_sinter_align.sinter_tier_fold.dto import (
+    CellBundleDelta,
     FoldInvariantError,
     ShardFoldDelta,
     StackFoldSummary,
@@ -156,8 +157,14 @@ class AxialFoldEngine:
         shard_id: str,
         version_id: str,
         segment_tag: str = "default",
+        cell: CellCoordinate | None = None,
     ) -> ShardFoldDelta:
-        """Fold canonicalized records into a reversible per-tier shard delta."""
+        """Fold canonicalized records into a reversible per-tier shard delta.
+
+        When ``cell`` is provided the delta is tagged with the
+        ``(furnace_id, segment_id)`` isolation coordinate; its tier accumulators
+        remain keyed by raw tier id inside that cell.
+        """
         grouped_active: dict[str, list[MaskedSampleRecord]] = {}
         masked_by_tier: dict[str, int] = {}
         tiers_seen: set[str] = set()
@@ -194,7 +201,19 @@ class AxialFoldEngine:
                 sum_ram=pairwise_dd_sum([(r.sample.ram_mpa, 0.0) for r in active]),
                 sum_density=pairwise_dd_sum([(r.sample.density_ratio, 0.0) for r in active]),
             )
-        return ShardFoldDelta(shard_id, version_id, total_active, total_masked, tier_deltas, segment_tag)
+        if cell is None:
+            return ShardFoldDelta(shard_id, version_id, total_active, total_masked, tier_deltas, segment_tag)
+        return ShardFoldDelta(
+            shard_id=shard_id,
+            version_id=version_id,
+            active_count=total_active,
+            masked_count=total_masked,
+            tier_deltas=tier_deltas,
+            segment_tag=segment_tag if segment_tag != "default" else cell.segment_id,
+            furnace_id=cell.furnace_id,
+            segment_id=cell.segment_id,
+            cell_key=cell.key,
+        )
 
     def apply_delta(self, delta: ShardFoldDelta) -> StackFoldSummary:
         """Merge a shard delta into the engine state and return the updated summary."""
@@ -216,3 +235,131 @@ class AxialFoldEngine:
 
     def summarize(self) -> StackFoldSummary:
         return finalize_stack_summary(self._tiers)
+
+
+class CellFoldRegistry:
+    """Stateful registry of one bounded :class:`AxialFoldEngine` per isolation cell.
+
+    The registry keeps the v1 single-stack arithmetic untouched while scoping
+    cumulative state by ``(furnace_id, segment_id)``. Each cell retains only
+    O(tiers) fixed-size compensated accumulators, so memory stays linear in
+    the number of cells and tiers rather than in the number of samples.
+    """
+
+    def __init__(self) -> None:
+        self._engines: dict[str, AxialFoldEngine] = {}
+        self._coords: dict[str, CellCoordinate] = {}
+
+    def cell_keys(self) -> list[str]:
+        return sorted(self._engines.keys())
+
+    def coordinates(self) -> dict[str, CellCoordinate]:
+        return dict(sorted(self._coords.items()))
+
+    def coordinate(self, cell_key: str) -> CellCoordinate:
+        if cell_key not in self._coords:
+            raise FoldInvariantError(f"unknown cell key: {cell_key!r}")
+        return self._coords[cell_key]
+
+    def get_engine(self, cell_key: str, coordinate: CellCoordinate | None = None) -> AxialFoldEngine:
+        engine = self._engines.get(cell_key)
+        if engine is None:
+            engine = AxialFoldEngine()
+            self._engines[cell_key] = engine
+            if coordinate is not None:
+                self._coords[cell_key] = coordinate
+            elif cell_key not in self._coords:
+                self._coords[cell_key] = CellCoordinate.parse(cell_key)
+        elif coordinate is not None:
+            self._coords[cell_key] = coordinate
+        return engine
+
+    def fold_delta(
+        self,
+        coordinate: CellCoordinate,
+        records: Sequence[MaskedSampleRecord],
+        shard_id: str,
+        version_id: str,
+    ) -> ShardFoldDelta:
+        """Build a tagged single-cell delta from canonicalized records."""
+        return AxialFoldEngine().fold_records_to_delta(
+            records, shard_id, version_id, cell=coordinate
+        )
+
+    def apply_delta(self, delta: ShardFoldDelta) -> StackFoldSummary:
+        """Merge a cell-tagged delta into its owning cell engine."""
+        if not delta.cell_key:
+            raise FoldInvariantError("cannot apply delta without cell_key to CellFoldRegistry")
+        coord = CellCoordinate(delta.furnace_id or CellCoordinate.parse(delta.cell_key).furnace_id,
+                                delta.segment_id or CellCoordinate.parse(delta.cell_key).segment_id)
+        engine = self.get_engine(delta.cell_key, coord)
+        return engine.apply_delta(delta)
+
+    def retract_delta(self, delta: ShardFoldDelta) -> StackFoldSummary:
+        """Subtract a previously applied cell-tagged delta."""
+        if not delta.cell_key:
+            raise FoldInvariantError("cannot retract delta without cell_key from CellFoldRegistry")
+        engine = self._engines.get(delta.cell_key)
+        if engine is None:
+            if delta.active_count > 0:
+                raise FoldInvariantError(f"cannot retract unknown cell {delta.cell_key!r}")
+            return finalize_stack_summary({})
+        return engine.retract_delta(delta)
+
+    def summarize_cell(self, cell_key: str) -> StackFoldSummary:
+        engine = self._engines.get(cell_key)
+        if engine is None:
+            return finalize_stack_summary({})
+        return engine.summarize()
+
+    def summarize_all(self) -> dict[str, StackFoldSummary]:
+        return {key: engine.summarize() for key, engine in sorted(self._engines.items())}
+
+    def snapshot(self) -> dict[str, dict[str, TierFoldAccumulator]]:
+        return {key: engine.snapshot_accumulators() for key, engine in sorted(self._engines.items())}
+
+    def load_snapshot(
+        self,
+        snapshot: Mapping[str, Mapping[str, TierFoldAccumulator]],
+        coordinates: Mapping[str, CellCoordinate] | None = None,
+    ) -> None:
+        """Restore per-cell accumulators (e.g. from WAL checkpoints after restart)."""
+        self._engines.clear()
+        self._coords.clear()
+        for cell_key, tiers in sorted(snapshot.items()):
+            engine = AxialFoldEngine()
+            engine.load_accumulators(dict(tiers))
+            self._engines[cell_key] = engine
+            coord = None
+            if coordinates is not None and cell_key in coordinates:
+                coord = coordinates[cell_key]
+            self._coords[cell_key] = coord or CellCoordinate.parse(cell_key)
+
+    def reset(self) -> None:
+        self._engines.clear()
+        self._coords.clear()
+
+    def total_active_count(self) -> int:
+        return sum(engine.summarize().total_active_count for engine in self._engines.values())
+
+    def total_masked_count(self) -> int:
+        return sum(engine.summarize().total_masked_count for engine in self._engines.values())
+
+    def build_bundle(
+        self,
+        version_id: str,
+        deltas: Sequence[ShardFoldDelta],
+    ) -> CellBundleDelta:
+        cells: dict[str, ShardFoldDelta] = {}
+        for delta in deltas:
+            key = delta.cell_key or f"{delta.furnace_id}\x1f{delta.segment_id}"
+            if key in cells:
+                raise FoldInvariantError(f"duplicate cell delta in bundle: {key!r}")
+            cells[key] = delta
+        return CellBundleDelta(version_id=version_id, cells=cells)
+
+    def apply_bundle(self, bundle: CellBundleDelta) -> dict[str, StackFoldSummary]:
+        return {key: self.apply_delta(delta) for key, delta in sorted(bundle.cells.items())}
+
+    def retract_bundle(self, bundle: CellBundleDelta) -> dict[str, StackFoldSummary]:
+        return {key: self.retract_delta(delta) for key, delta in sorted(bundle.cells.items())}

@@ -5,7 +5,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from aln_sinter_align.sinter_tier_fold.dto import ShardFoldDelta, TierFoldAccumulator
+from aln_sinter_align.sinter_tier_fold.dto import (
+    CellBundleDelta,
+    ShardFoldDelta,
+    TierFoldAccumulator,
+)
 
 
 class OptimisticLockError(RuntimeError):
@@ -75,6 +79,44 @@ class TierCheckpointRow:
 
 
 @dataclass(frozen=True, slots=True)
+class CellCheckpointRow:
+    """Persisted per ``(version_id, furnace, segment, tier)`` fold checkpoint."""
+
+    version_id: str
+    cell_key: str
+    furnace_id: str
+    segment_id: str
+    tier_id: str
+    lock_rev: int
+    active_count: int
+    masked_count: int
+    mean_temp_c: float
+    temp_var: float
+    mean_ram_mpa: float
+    accumulator: TierFoldAccumulator
+    is_isolated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CellPressCheckpointRow:
+    """Persisted per ``(version_id, cell)`` press epoch for restart recovery."""
+
+    version_id: str
+    cell_key: str
+    furnace_id: str
+    segment_id: str
+    lock_rev: int
+    step_count: int
+    press_setpoint_mpa: float
+    soak_trim_c: float
+    pending_active_count: int
+    pending_micro_batch_count: int
+    sum_grad_press: tuple[float, float]
+    sum_grad_soak: tuple[float, float]
+    discarded_stale_buffers: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class CommitOutcome:
     """Result of an idempotent WAL shard commit."""
 
@@ -94,3 +136,4 @@ class RollbackOutcome:
     previous_version_id: str
     isolated_checkpoint_count: int
     retracted_delta: ShardFoldDelta | None = None
+    retracted_bundle: CellBundleDelta | None = None
